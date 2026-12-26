@@ -44,3 +44,12 @@ backend/data/
 
 # Benchmark scratch files (lexicons, tunnel logs); keep results/ and the report
 backend/benchmarks/_*
+
+
+# Terraform and Lambda build output (state can contain sensitive values)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+infra/.build/
+infra/.lambda.zip

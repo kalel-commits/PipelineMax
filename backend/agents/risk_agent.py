@@ -1,25 +1,25 @@
 from typing import Dict, Any, Optional, List
 
+from utils.secrets import redact
+
 # A PR is BLOCKED when its risk score reaches this threshold. The score function
-# below is calibrated so that the two hard rules the guardrail has always
-# enforced -- (a) any severity>=7 static finding, (b) a severity-critical path
-# change that matches a stored regression -- always land at or above it.
+# below is calibrated so that any severity>=7 static finding always lands at or
+# above it.
 BLOCK_THRESHOLD = 70
 
 
 def compute_risk_score(
     issues: List[Dict[str, Any]],
     impact_result: Dict[str, Any],
-    historical_match: Optional[str],
 ) -> int:
     """Deterministic 0-100 risk score. A transparent weighted sum of the signals
-    the three analyzers actually produce -- no model, no randomness, same input
-    always yields the same number.
+    the analyzers actually produce -- no model, no randomness, same input always
+    yields the same number. Past failures are reported but deliberately not scored:
+    otherwise the same diff would get a different verdict on a different day.
 
       base            = highest static-finding severity (1-9)  x 9      -> 0..81
       pile-up         = +4 per extra finding, capped at 3 extras        -> 0..12
       critical path   = +12 if the change reaches an auth/config/etc. path
-      known regression= +15 if this exact failure pattern was seen before
     """
     max_sev = max((i.get("severity", 0) for i in issues), default=0)
     score = max_sev * 9
@@ -27,14 +27,10 @@ def compute_risk_score(
         score += min(len(issues) - 1, 3) * 4
     if impact_result.get("critical_hit"):
         score += 12
-    if historical_match:
-        score += 15
 
-    # Floors: the historically-enforced hard rules must always clear the gate.
+    # Floor: a high-severity finding must always clear the gate.
     if any(i.get("severity", 0) >= 7 for i in issues):
         score = max(score, 75)
-    if impact_result.get("critical_hit") and historical_match:
-        score = max(score, 72)
 
     return max(0, min(100, score))
 
@@ -77,12 +73,12 @@ class RiskAgent:
         return verdict
 
     def decide(self, pr_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Deterministic ALLOW/BLOCK gate. Runs the three analyzers and the
+        """Deterministic ALLOW/BLOCK/REVIEW gate. Runs the three analyzers and the
         in-memory regression lexicon; no LLM, no disk writes, no network."""
         files = pr_data.get("files", [])
         impact_result = self.impact.analyze(files)
         sim_result = self.sim.analyze(files)
-        historical_pattern = self.memory.check_lexicon(sim_result["issues"])
+        historical_pattern = self.memory.check_lexicon(sim_result["issues"], pr_data.get("repo", ""))
         return self.synthesize(impact_result, sim_result, historical_pattern)
 
     def synthesize(
@@ -91,12 +87,14 @@ class RiskAgent:
         sim_result: Dict[str, Any],
         historical_pattern: Optional[str],
     ) -> Dict[str, Any]:
-        """Turn the three analyzers' outputs into a scored ALLOW/BLOCK verdict.
+        """Turn the three analyzers' outputs into a scored verdict: ALLOW, BLOCK, or
+        REVIEW when part of the change could not be scanned.
         Pure function of its inputs -- no I/O -- so an orchestrator can time each
         analyzer separately and still get the identical verdict."""
         issues = sim_result["issues"]
-        score = compute_risk_score(issues, impact_result, historical_pattern)
+        score = compute_risk_score(issues, impact_result)
         block = score >= BLOCK_THRESHOLD
+        unscanned = sim_result.get("unscanned", [])
 
         findings = [
             {
@@ -112,9 +110,21 @@ class RiskAgent:
         ]
         if historical_pattern:
             findings.append({
-                "severity": "HIGH", "category": "regression", "title": historical_pattern,
+                "severity": "NONE", "category": "history", "title": historical_pattern,
                 "file": impact_result.get("path", ""), "line": 0, "evidence": "", "rule_id": "memory_match",
             })
+
+        if not block and unscanned:
+            return {
+                "verdict": "REVIEW",
+                "risk_score": score,
+                "reason": f"Not fully scanned: {len(unscanned)} file(s) need manual review. No blocking issue in the rest.",
+                "impact": impact_result,
+                "issues": issues,
+                "unscanned": unscanned,
+                "findings": findings,
+                "historical_match": historical_pattern,
+            }
 
         if not block:
             return {
@@ -137,7 +147,7 @@ class RiskAgent:
         if impact_result["critical_hit"]:
             details.append(f"Semantic blast radius: {impact_result['flow']} ({impact_result['path']})")
         if historical_pattern:
-            details.append(f"Regression match: {historical_pattern}")
+            details.append(f"Seen before: {historical_pattern}")
 
         return {
             "verdict": "BLOCK",
@@ -148,6 +158,7 @@ class RiskAgent:
                 + (f" in a critical path ({impact_result['flow']})" if impact_result["critical_hit"] else "")
             ),
             "details": details,
+            "unscanned": unscanned,
             "impact": impact_result,
             "issues": issues,
             "findings": findings,
@@ -165,7 +176,7 @@ class RiskAgent:
         self.memory.store_failure(pr_data, verdict["issues"])
 
         if self.remediation is not None:
-            diff_context = "\n".join(f.get("patch", "") for f in pr_data.get("files", []))
+            diff_context = redact("\n".join(f.get("patch", "") for f in pr_data.get("files", [])))
             verdict["suggestion"] = await self.remediation.suggest_fix(verdict["issues"], diff_context)
         else:
             verdict["suggestion"] = {"source": "none", "summary": "No remediation engine configured.", "fixes": []}

@@ -43,7 +43,7 @@ class WebhookHandler:
             await self.github_checks.publish_error(owner, repo, sha, f"{prefix}: {e}")
             return {"verdict": "ERROR", "reason": str(e)}
 
-        pr_data = {"id": pull_number, "branch": pr.get("head", {}).get("ref", "main"), "files": files}
+        pr_data = {"id": pull_number, "repo": f"{owner}/{repo}", "branch": pr.get("head", {}).get("ref", "main"), "files": files}
 
         # Deterministic gate first, then publish the merge status immediately. The
         # LLM remediation call (BLOCK only, ~1-2s) does not feed the commit status
@@ -53,14 +53,22 @@ class WebhookHandler:
         # error via the caller's timeout.
         verdict = self.risk_agent.decide(pr_data)
         await pending_task
-        await self.github_checks.publish_verdict(owner, repo, sha, verdict)
+        verdict["status_posted"] = await self.github_checks.publish_verdict(owner, repo, sha, verdict)
+        self._detach(self.github_checks.publish_comment(owner, repo, pull_number, verdict))
 
         if verdict["verdict"] == "BLOCK":
-            task = asyncio.ensure_future(self._enrich(owner, repo, sha, verdict, pr_data))
-            self._enrich_tasks.add(task)
-            task.add_done_callback(self._enrich_tasks.discard)
+            self._detach(self._enrich(owner, repo, sha, verdict, pr_data))
 
         return verdict
+
+    def _detach(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self._enrich_tasks.add(task)
+        task.add_done_callback(self._enrich_tasks.discard)
+
+    async def wait_for_enrichment(self) -> None:
+        """Finish detached work. Needed where the process is frozen on return (Lambda)."""
+        await asyncio.gather(*self._enrich_tasks)
 
     async def _enrich(self, owner, repo, sha, verdict, pr_data) -> None:
         try:

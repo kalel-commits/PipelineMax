@@ -7,10 +7,18 @@ from typing import List, Dict, Any, Optional
 _DEFAULT_STORE_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "regression_lexicon.json")
 
 
-def _signature(category: str, rule_id: str) -> str:
-    """A stable id for 'this kind of failure, in this kind of code' so repeats
-    across unrelated PRs/files still get recognized as the same regression pattern."""
-    return hashlib.sha256(f"{category}:{rule_id}".encode()).hexdigest()[:16]
+def signature(repo: str, category: str, rule_id: str) -> str:
+    """A stable id for 'this kind of failure, in this repo' so repeats across
+    unrelated PRs/files still get recognized as the same pattern."""
+    return hashlib.sha256(f"{repo}:{category}:{rule_id}".encode()).hexdigest()[:16]
+
+
+def describe_match(issue: Dict[str, Any], entry: Dict[str, Any]) -> str:
+    return (
+        f"This '{issue.get('category')}' pattern ({issue.get('rule_id')}) "
+        f"has triggered the guardrail {entry['occurrences']} time(s) before, "
+        f"most recently in {entry.get('last_file', 'a previous PR')}."
+    )
 
 
 class MemoryAgent:
@@ -41,32 +49,30 @@ class MemoryAgent:
             json.dump(data, fh, indent=2)
         self._cache = data
 
-    def check_lexicon(self, issues: List[Dict[str, Any]]) -> Optional[str]:
+    def check_lexicon(self, issues: List[Dict[str, Any]], repo: str = "") -> Optional[str]:
         """Given this PR's detected issues, has this exact failure pattern been
         seen (and recorded as a real failure) before?"""
         if not issues:
             return None
         lexicon = self._cache
         for issue in issues:
-            sig = _signature(issue.get("category", ""), issue.get("rule_id", ""))
+            sig = signature(repo, issue.get("category", ""), issue.get("rule_id", ""))
             entry = lexicon.get(sig)
             if entry and entry.get("occurrences", 0) >= 1:
-                return (
-                    f"This '{issue.get('category')}' pattern ({issue.get('rule_id')}) "
-                    f"has triggered the guardrail {entry['occurrences']} time(s) before, "
-                    f"most recently in {entry.get('last_file', 'a previous PR')}."
-                )
+                return describe_match(issue, entry)
         return None
 
     def store_failure(self, pr_data: Dict[str, Any], issues: List[Dict[str, Any]]) -> None:
-        """Persist this failure so future PRs with the same pattern are recognized."""
+        """Persist this failure so future PRs with the same pattern are recognized.
+        Counts each PR once, however many times it is pushed to or redelivered."""
         if not issues:
             return
         lexicon = dict(self._cache)
         for issue in issues:
-            sig = _signature(issue.get("category", ""), issue.get("rule_id", ""))
+            sig = signature(pr_data.get("repo", ""), issue.get("category", ""), issue.get("rule_id", ""))
             entry = dict(lexicon.get(sig, {"occurrences": 0}))  # copy: don't mutate the live cache in place
-            entry["occurrences"] = entry.get("occurrences", 0) + 1
+            if entry.get("last_pr") != pr_data.get("id") or not entry["occurrences"]:
+                entry["occurrences"] += 1
             entry["last_file"] = issue.get("file")
             entry["last_pr"] = pr_data.get("id")
             entry["last_seen"] = time.time()

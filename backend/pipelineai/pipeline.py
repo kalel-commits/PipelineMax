@@ -39,7 +39,7 @@ class AnalysisResult:
     repo: str
     pr_number: int
     branch: str
-    verdict: str                     # ALLOW | BLOCK | ERROR
+    verdict: str                     # ALLOW | BLOCK | REVIEW | ERROR
     risk_score: int
     reason: str
     findings: List[Dict[str, Any]] = field(default_factory=list)
@@ -166,7 +166,7 @@ class AnalysisPipeline:
             t0 = time.perf_counter()
             verdict_dict = {"verdict": "BLOCK", "issues": result.issues,
                             "suggestion": {"source": "pending", "summary": "", "fixes": []}}
-            await self.risk.enrich(verdict_dict, {"id": pr_number, "files": files})
+            await self.risk.enrich(verdict_dict, {"id": pr_number, "repo": f"{owner}/{repo}", "files": files})
             result.suggestion = verdict_dict["suggestion"]
             result.remediation_ms = (time.perf_counter() - t0) * 1000
 
@@ -222,7 +222,7 @@ class AnalysisPipeline:
 
         tick("memory")
         t0 = time.perf_counter()
-        historical = self.memory.check_lexicon(sim_result["issues"])
+        historical = self.memory.check_lexicon(sim_result["issues"], f"{owner}/{repo}" if owner else "")
         timings.append(StageTiming("memory", (time.perf_counter() - t0) * 1000, {
             "historical_patterns": len(self.memory._cache),
             "matches": 1 if historical else 0,

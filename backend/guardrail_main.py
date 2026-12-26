@@ -1,6 +1,4 @@
 import os
-import hmac
-import hashlib
 import asyncio
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -16,6 +14,7 @@ from agents.memory_agent import MemoryAgent
 from agents.simulation_agent import SimulationAgent
 from agents.risk_agent import RiskAgent
 from utils.ai_remediation import AIRemediation
+from utils.signature import valid_signature
 
 load_dotenv()
 
@@ -79,11 +78,7 @@ webhook_handler = WebhookHandler(github_client, risk_agent, github_checks)
 
 
 def verify_signature(payload_body: bytes, signature_header: str) -> bool:
-    if not signature_header or not WEBHOOK_SECRET:
-        return False
-    hash_object = hmac.new(WEBHOOK_SECRET.encode("utf-8"), msg=payload_body, digestmod=hashlib.sha256)
-    expected_signature = "sha256=" + hash_object.hexdigest()
-    return hmac.compare_digest(expected_signature, signature_header)
+    return valid_signature(WEBHOOK_SECRET, payload_body, signature_header)
 
 
 # Bounded set of GitHub delivery IDs we've already accepted, so a redelivered or
