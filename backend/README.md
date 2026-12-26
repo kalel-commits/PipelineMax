@@ -27,11 +27,12 @@ pipelineai check owner/repo N        GitHub PR webhook (POST /webhook)
    │                   (eval/exec, shell=True, SQL build, pickle/yaml.load,
    │                    verify=False, hardcoded secret, weak hash, bare except…)
    ├─ MemoryAgent      JSON-file regression lexicon; counts how often each
-   │                   (category, rule) has BLOCKed a PR before
+   │                   (repo, category, rule) has BLOCKed a PR before (reported, not scored)
    └─ RiskAgent.synthesize()
                        │  compute_risk_score() → 0-100  (transparent weighted sum)
                        ▼
              score ≥ 70  →  BLOCK          score < 70  →  ALLOW
+             (not BLOCK, but part of the diff could not be scanned  →  REVIEW)
                        ▼
    GitHubChecksAPI.publish_verdict()            (real commit-status API call)
                        ▼
@@ -71,7 +72,7 @@ pipelineai config                         # effective config, secrets redacted
 pipelineai version
 ```
 
-`check` / `analyze` exit **0** on ALLOW, **1** on BLOCK, **2** on ERROR — usable
+`check` / `analyze` exit **0** on ALLOW, **1** on BLOCK, **2** on REVIEW or ERROR — usable
 as a CI gate. (Without `pip install -e .`, use `python -m pipelineai …`.)
 
 ### Webhook server
@@ -129,7 +130,7 @@ pip install -r requirements-dev.txt
 pytest -v
 ```
 
-52 tests. GitHub and OpenAI are mocked at the network boundary — nothing in the
+GitHub and OpenAI are mocked at the network boundary — nothing in the
 suite makes a real external API call. Coverage: HMAC verification, delivery-ID
 de-duplication, the AST impact analysis, all 10 Simulation rules, the regression
 lexicon (determinism + simulated-restart persistence), `compute_risk_score`, the
@@ -152,7 +153,7 @@ For a live check against real services: `pipelineai doctor`.
   submitted code is ever executed.** It catches the code *shapes* that fail under
   hostile input (injection sinks, unsafe deserialization, disabled TLS, …); it is
   a targeted linter, not a fuzzer or a sandbox.
-- **"Regression detection" = an occurrence counter** keyed by `(category, rule_id)`,
+- **"Regression detection" = an occurrence counter** keyed by `(repo, category, rule_id)`,
   persisted to JSON. The Memory Agent recognizes a pattern only after a prior PR
   was BLOCKed on it. It does not train a model.
 - **AI is not in the decision.** `compute_risk_score` → threshold is the whole
@@ -167,7 +168,10 @@ For a live check against real services: `pipelineai doctor`.
   `ast_parseable` per file so this is visible, not hidden.
 - **Regex rules have false negatives** (e.g. multi-line injection sinks,
   indirection through helpers) and can have false positives on unusual code.
-- **No database.** Regression history is one JSON file, single-writer.
+- **Size caps.** 300 files, 200,000 characters per file and 2,000 per line. Anything
+  beyond a cap gives REVIEW (commit status `error`), never ALLOW.
+- **No way to suppress a finding yet.** A false positive needs an admin override.
+- **History is one JSON file, single-writer**, except on AWS, where it is DynamoDB.
 - **Delivery de-dup is in-memory and per-process** — a redeploy or a second
   instance forgets recent delivery IDs. HMAC is the real anti-forgery control.
 - **Unauthenticated webhooks if `WEBHOOK_SECRET` is unset.** Set it for any

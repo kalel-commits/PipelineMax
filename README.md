@@ -21,7 +21,7 @@ $ pipelineai check acme/payment-service 142
 │                                                                        │
 │  FINDINGS                                                               │
 │    HIGH   sql_dynamic_query   SQL query built via f-string   db.py:41   │
-│    HIGH   memory_match        Regression pattern seen 3x     auth.py    │
+│    NONE   memory_match        Pattern seen 3x before         auth.py    │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -35,8 +35,8 @@ $ pipelineai check acme/payment-service 142
 |---|---|---|
 | **Impact Agent** | `ast.parse()` of the added diff lines → the functions/classes a change defines; critical-path keyword match on file paths | data-flow / taint / type analysis |
 | **Simulation Agent** | 10 deterministic regex rules over added lines (`eval`/`exec`, `shell=True`, SQL string-building, `pickle`/`yaml.load`, `verify=False`, hardcoded secret, weak hash, bare `except`, unchecked payload access) | executing submitted code; fuzzing; a sandbox |
-| **Memory Agent** | occurrence counter keyed by `(category, rule_id)`, persisted to a JSON file; flags a pattern that BLOCKed a prior PR | a trained model |
-| **Risk Agent** | `compute_risk_score()` — a transparent weighted sum (0–100) of the above → `BLOCK` at ≥ 70 | an LLM making the decision |
+| **Memory Agent** | occurrence counter keyed by `(repo, category, rule_id)`, in a JSON file or DynamoDB; reports a pattern that BLOCKed a prior PR, without changing the score | a trained model |
+| **Risk Agent** | `compute_risk_score()` — a transparent weighted sum (0–100) of the above → `BLOCK` at ≥ 70; `REVIEW` when part of the diff could not be scanned | an LLM making the decision |
 
 **The gate is 100% deterministic.** The optional LLM (`OPENAI_API_KEY`, any
 OpenAI-compatible endpoint) only writes the remediation paragraph attached to a
@@ -64,7 +64,7 @@ pipelineai check pallets/flask 6144                       # real PR from GitHub
 pipelineai doctor                                         # live preflight checks
 ```
 
-`check` / `analyze` exit **0** ALLOW · **1** BLOCK · **2** ERROR — drop it into CI.
+`check` / `analyze` exit **0** ALLOW · **1** BLOCK · **2** REVIEW or ERROR — drop it into CI.
 
 ### As a webhook server (production)
 
@@ -79,6 +79,11 @@ The server verifies `X-Hub-Signature-256` (HMAC SHA-256), de-duplicates on
 
 ---
 
+## Deploy (AWS)
+
+Serverless: API Gateway → Lambda → SQS → Lambda, with DynamoDB, a dead-letter
+queue, alarms and a budget alert, all in Terraform. Steps: [infra/README.md](infra/README.md).
+
 ## Deploy (Render)
 
 Docker image, binds `$PORT`, non-root, health-checked at `/health`.
@@ -86,7 +91,7 @@ Docker image, binds `$PORT`, non-root, health-checked at `/health`.
 1. Render → New → **Blueprint** → this repo ([`render.yaml`](render.yaml)) — or
    New → Web Service → Docker, Root Directory `backend`, Health Check `/health`.
 2. Environment tab: `WEBHOOK_SECRET` (required for a public URL), `GITHUB_TOKEN`
-   (required to *post* statuses — needs "Commit statuses: write"), optional
+   (required to *post* statuses — needs "Commit statuses: write", plus "Pull requests: write" for the comment explaining a verdict), optional
    `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL`. **Do not set `PORT`.**
 
 Full env-var table with behavior-if-missing: [backend/README.md](backend/README.md#environment-variables).
@@ -100,7 +105,7 @@ There is **no frontend** — this is a headless CLI + webhook service.
 ```bash
 cd backend
 pip install -r requirements-dev.txt
-pytest -q          # 52 tests
+pytest -q
 pipelineai doctor  # live: GitHub auth + token scope + LLM reachability
 ```
 
