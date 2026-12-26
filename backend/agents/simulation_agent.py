@@ -6,11 +6,24 @@ from utils.secrets import contains_secret, redact
 
 # A SQL statement, not an English sentence that happens to say "select" or "from".
 # Upper-case keywords are enough on their own; lower-case needs more SQL shape.
-_SQL = (
+_SQL_RE = re.compile(
     r"(?:\bSELECT\b.*\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+\S+\s+SET\b|\bDELETE\s+FROM\b|\bDROP\s+TABLE\b"
     r"|(?i:\bselect\s+(?:\*|[\w.]+(?:\s*,\s*[\w.]+)*)\s+from\b|\binsert\s+into\s+\S+\s*\("
     r"|\bupdate\s+\S+\s+set\s+\S+\s*=|\bwhere\s+\S+\s*(?:=|<|>|like\b|in\b)))"
 )
+
+# f"...{x}", "...".format(x), "..." + x, "..." % x
+_INTERPOLATION_RE = re.compile(r"""\bf["'][^{]*\{|["']\s*(?:\.format\(|[+%])""")
+
+
+def _is_dynamic_sql(line: str) -> bool:
+    # Two cheap searches; one combined pattern backtracks badly on hostile input.
+    return bool(_INTERPOLATION_RE.search(line) and _SQL_RE.search(line))
+
+
+# Longer lines (minified code, embedded data) are only scanned up to here and the
+# file is reported as not fully scanned, which keeps regex time bounded.
+MAX_LINE_CHARS = 2000
 
 # Prose: nothing here is executed, so only the secret rule applies.
 _DOC_EXTENSIONS = (".md", ".rst", ".txt", ".adoc")
@@ -58,9 +71,7 @@ _RULES = [
         # Catches the assign-then-execute pattern the inline rule above misses:
         #   q = f\"SELECT ... {user_input} ...\"; db.execute(q)
         "id": "sql_dynamic_query",
-        "pattern": re.compile(
-            r"""\bf["'](?=.*""" + _SQL + r""")(?=.*\{)|["'].*""" + _SQL + r""".*["']\s*(?:\.format\(|[+%])""",
-        ),
+        "matches": _is_dynamic_sql,
         "category": "security",
         "severity": 8,
         "message": "SQL query string assembled with an f-string / .format / concatenation of user data.",
@@ -90,6 +101,7 @@ _RULES = [
     {
         "id": "hardcoded_secret",
         "matches": contains_secret,
+        "applies_to_docs": True,
         "category": "security",
         "severity": 7,
         "message": "Possible hardcoded credential/secret assigned to a literal string.",
@@ -143,10 +155,17 @@ def _matching_rules(filename: str, line: str) -> List[Dict[str, Any]]:
     name = filename.lower()
     is_doc = name.endswith(_DOC_EXTENSIONS)
     code = _strip_python_comment(line) if name.endswith((".py", ".pyi")) else line
-    return [
-        rule for rule in _RULES
-        if (rule["matches"](line) if "matches" in rule else not is_doc and rule["pattern"].search(code))
-    ]
+    matched = []
+    for rule in _RULES:
+        if rule.get("applies_to_docs"):
+            hit = rule["matches"](line)
+        elif is_doc:
+            hit = False
+        else:
+            hit = rule["matches"](code) if "matches" in rule else rule["pattern"].search(code)
+        if hit:
+            matched.append(rule)
+    return matched
 
 
 class SimulationAgent:
@@ -157,15 +176,18 @@ class SimulationAgent:
     def analyze(self, files: List[Dict[str, Any]]) -> Dict[str, Any]:
         issues: List[Dict[str, Any]] = []
         added_lines_scanned = 0
+        unscanned: List[Dict[str, str]] = []
 
         for f in files:
             filename = f.get("filename", "")
             patch = f.get("patch", "")
-            if not patch:
-                continue
+            reason = f.get("unscanned", "")
 
             for line_no, content in added_lines(patch):
                 added_lines_scanned += 1
+                if len(content) > MAX_LINE_CHARS and not filename.lower().endswith(_DOC_EXTENSIONS):
+                    reason = reason or f"line {line_no} is longer than {MAX_LINE_CHARS} characters"
+                    content = content[:MAX_LINE_CHARS]
                 for rule in _matching_rules(filename, content):
                     issues.append(
                         {
@@ -180,10 +202,14 @@ class SimulationAgent:
                         }
                     )
 
+            if reason:
+                unscanned.append({"file": filename, "reason": reason})
+
         failed = any(issue["severity"] >= 7 for issue in issues)
         return {
             "failed": failed,
             "issues": issues,
+            "unscanned": unscanned,
             "rules_evaluated": RULE_COUNT,
             "added_lines_scanned": added_lines_scanned,
         }

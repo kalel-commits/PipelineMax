@@ -20,7 +20,7 @@ def _touched_function_names(added_source: str) -> List[str]:
     or touches, as opposed to a filename substring guess."""
     try:
         tree = ast.parse(added_source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):  # the last two: hostile nesting
         return []
 
     names: List[str] = []

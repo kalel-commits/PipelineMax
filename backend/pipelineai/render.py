@@ -21,8 +21,8 @@ if not sys.stdout.isatty() and "COLUMNS" not in os.environ:
     _w = 110
 console = Console(width=_w)
 
-_VERDICT_STYLE = {"ALLOW": "bold green", "BLOCK": "bold red", "ERROR": "bold yellow"}
-_VERDICT_MARK = {"ALLOW": "●", "BLOCK": "●", "ERROR": "▲"}
+_VERDICT_STYLE = {"ALLOW": "bold green", "BLOCK": "bold red", "REVIEW": "bold yellow", "ERROR": "bold yellow"}
+_VERDICT_MARK = {"ALLOW": "●", "BLOCK": "●", "REVIEW": "▲", "ERROR": "▲"}
 _SEV_STYLE = {"HIGH": "bold red", "MEDIUM": "yellow", "LOW": "dim", "NONE": "dim"}
 
 

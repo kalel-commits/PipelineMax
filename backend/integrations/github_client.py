@@ -8,11 +8,11 @@ _SKIP_EXTENSIONS = {
     ".lock", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".woff", ".woff2",
     ".ttf", ".eot", ".pdf", ".zip", ".tar", ".gz", ".mp4", ".mp3", ".db", ".sqlite3",
 }
-_SKIP_PATH_SEGMENTS = ("node_modules/", "vendor/", ".git/", "dist/", "build/", "__pycache__/")
 
 # Hard caps so one huge PR can't stall the guardrail or blow past GitHub rate limits.
-MAX_FILES_ANALYZED = 50
-MAX_PATCH_CHARS = 4000
+# Whatever falls outside them is marked "unscanned" so it can never pass as ALLOW.
+MAX_FILES_ANALYZED = 300
+MAX_PATCH_CHARS = 200_000
 
 
 class GitHubAPIError(Exception):
@@ -33,8 +33,6 @@ class GitHubRateLimitError(GitHubAPIError):
 
 def _is_analyzable(filename: str) -> bool:
     lower = filename.lower()
-    if any(seg in lower for seg in _SKIP_PATH_SEGMENTS):
-        return False
     for ext in _SKIP_EXTENSIONS:
         if lower.endswith(ext):
             return False
@@ -90,13 +88,14 @@ class GitHubClient:
         """Fetch changed files for a PR, each with its filename and unified diff patch.
 
         Paginates until MAX_FILES_ANALYZED is reached or GitHub stops returning pages.
+        An entry has an "unscanned" reason when its full diff is not available.
         Raises GitHubAPIError subclasses on auth/rate-limit/not-found so callers can
         distinguish "PR touched no analyzable files" from "we couldn't ask GitHub".
         """
         files: List[Dict[str, Any]] = []
         page = 1
         client = self._get_client()
-        while len(files) < MAX_FILES_ANALYZED:
+        while True:
             url = f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pull_number}/files"
             try:
                 resp = await client.get(
@@ -118,9 +117,18 @@ class GitHubClient:
                 filename = entry.get("filename", "")
                 if not _is_analyzable(filename):
                     continue
-                patch = entry.get("patch", "")  # binary/renamed-only files omit "patch"
+                if len(files) >= MAX_FILES_ANALYZED:
+                    files.append({"filename": filename, "patch": "",
+                                  "unscanned": f"PR changes more than {MAX_FILES_ANALYZED} files"})
+                    return files
+                patch = entry.get("patch") or ""
+                unscanned = ""
                 if len(patch) > MAX_PATCH_CHARS:
-                    patch = patch[:MAX_PATCH_CHARS] + "\n# ...(patch truncated for analysis)"
+                    patch = patch[:MAX_PATCH_CHARS]
+                    unscanned = f"diff is larger than {MAX_PATCH_CHARS} characters"
+                elif not patch and entry.get("additions", 0):
+                    # Renames and binaries have no patch and no additions either.
+                    unscanned = "GitHub did not provide the diff (too large)"
                 files.append(
                     {
                         "filename": filename,
@@ -128,16 +136,48 @@ class GitHubClient:
                         "status": entry.get("status", "modified"),
                         "additions": entry.get("additions", 0),
                         "deletions": entry.get("deletions", 0),
+                        "unscanned": unscanned,
                     }
                 )
-                if len(files) >= MAX_FILES_ANALYZED:
-                    break
 
             if len(batch) < 100:
                 break
             page += 1
 
         return files
+
+    async def upsert_comment(
+        self, owner: str, repo: str, pull_number: int, marker: str, body: str, *, create: bool = True
+    ) -> bool:
+        """Edit the PR comment containing ``marker``, or post it if there is none
+        (unless ``create`` is False). Returns False on failure, never raises."""
+        base = f"{GITHUB_API}/repos/{owner}/{repo}/issues"
+        client = self._get_client()
+        try:
+            page = 1
+            while True:
+                resp = await client.get(f"{base}/{pull_number}/comments", headers=self._headers(),
+                                        params={"per_page": 100, "page": page})
+                _raise_for_status(resp, "list_comments")
+                batch = resp.json()
+                for comment in batch:
+                    if marker in (comment.get("body") or ""):
+                        edited = await client.patch(f"{base}/comments/{comment['id']}",
+                                                    headers=self._headers(), json={"body": body})
+                        if edited.status_code < 400:
+                            return True
+                        # Not ours (someone pasted the marker): keep looking.
+                if len(batch) < 100:
+                    break
+                page += 1
+            if not create:
+                return True
+            resp = await client.post(f"{base}/{pull_number}/comments", headers=self._headers(), json={"body": body})
+            _raise_for_status(resp, "create_comment")
+            return True
+        except Exception as e:
+            print(f"[GitHubClient] Failed to post PR comment: {e}")
+            return False
 
     async def set_commit_status(
         self,

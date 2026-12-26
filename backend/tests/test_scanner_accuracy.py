@@ -123,7 +123,7 @@ def test_pushing_again_to_the_same_pr_is_counted_once(tmp_path):
 
 @pytest.mark.parametrize("unit", ['"SELECT ', '"SELECT FROM ', "f'{", "password ", 'execute("+', "a_"])
 def test_hostile_long_lines_do_not_stall_the_scanner(unit):
-    line = (unit * 1000)[:1000]
+    line = (unit * 2000)[:2000]
     t0 = time.perf_counter()
     SimulationAgent().analyze([{"filename": "a.py", "patch": patch(line)}])
     assert time.perf_counter() - t0 < 1.0

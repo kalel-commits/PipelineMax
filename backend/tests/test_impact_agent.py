@@ -51,3 +51,9 @@ def test_deterministic_same_input_same_output():
     r1 = agent.analyze(files)
     r2 = agent.analyze(files)
     assert r1 == r2
+
+
+def test_hostile_nesting_does_not_crash_the_parser():
+    patch = "@@ -0,0 +1,1 @@\n+x = " + "-" * 100_000 + "1"
+    result = ImpactAgent().analyze([{"filename": "a.py", "patch": patch}])
+    assert result["records"][0]["functions_touched"] == []

@@ -73,7 +73,7 @@ class RiskAgent:
         return verdict
 
     def decide(self, pr_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Deterministic ALLOW/BLOCK gate. Runs the three analyzers and the
+        """Deterministic ALLOW/BLOCK/REVIEW gate. Runs the three analyzers and the
         in-memory regression lexicon; no LLM, no disk writes, no network."""
         files = pr_data.get("files", [])
         impact_result = self.impact.analyze(files)
@@ -87,12 +87,14 @@ class RiskAgent:
         sim_result: Dict[str, Any],
         historical_pattern: Optional[str],
     ) -> Dict[str, Any]:
-        """Turn the three analyzers' outputs into a scored ALLOW/BLOCK verdict.
+        """Turn the three analyzers' outputs into a scored verdict: ALLOW, BLOCK, or
+        REVIEW when part of the change could not be scanned.
         Pure function of its inputs -- no I/O -- so an orchestrator can time each
         analyzer separately and still get the identical verdict."""
         issues = sim_result["issues"]
         score = compute_risk_score(issues, impact_result)
         block = score >= BLOCK_THRESHOLD
+        unscanned = sim_result.get("unscanned", [])
 
         findings = [
             {
@@ -111,6 +113,18 @@ class RiskAgent:
                 "severity": "NONE", "category": "history", "title": historical_pattern,
                 "file": impact_result.get("path", ""), "line": 0, "evidence": "", "rule_id": "memory_match",
             })
+
+        if not block and unscanned:
+            return {
+                "verdict": "REVIEW",
+                "risk_score": score,
+                "reason": f"Not fully scanned: {len(unscanned)} file(s) need manual review. No blocking issue in the rest.",
+                "impact": impact_result,
+                "issues": issues,
+                "unscanned": unscanned,
+                "findings": findings,
+                "historical_match": historical_pattern,
+            }
 
         if not block:
             return {
@@ -144,6 +158,7 @@ class RiskAgent:
                 + (f" in a critical path ({impact_result['flow']})" if impact_result["critical_hit"] else "")
             ),
             "details": details,
+            "unscanned": unscanned,
             "impact": impact_result,
             "issues": issues,
             "findings": findings,

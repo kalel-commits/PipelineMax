@@ -52,7 +52,7 @@ async def test_get_pull_request_files_filters_and_returns(monkeypatch):
         return _FakeResponse(200, [
             {"filename": "backend/app.py", "patch": "+x = 1", "status": "modified", "additions": 1, "deletions": 0},
             {"filename": "assets/logo.png", "patch": "", "status": "added"},
-            {"filename": "node_modules/lib/x.js", "patch": "+y", "status": "modified"},
+            {"filename": "yarn.lock", "patch": "+y", "status": "modified"},
         ])
 
     _patch_client(monkeypatch, responder)

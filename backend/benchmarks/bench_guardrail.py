@@ -164,6 +164,9 @@ class _StubGitHub:
         self.calls["status"] += 1
         return True
 
+    async def upsert_comment(self, *args, **kwargs):
+        return True
+
 
 @contextmanager
 def quiet():
